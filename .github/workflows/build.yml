@@ -2,6 +2,11 @@ name: Build Docker images
 
 on:
   workflow_dispatch:
+    inputs:
+      font_run_id:
+        description: Font pack workflow run ID
+        required: false
+        type: string
   schedule:
     - cron: "0 0 * * 5" # At 00:00 on Friday
   push:
@@ -52,12 +57,37 @@ jobs:
           registry: ${{ env.GHCR_REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Get latest font pack run ID
+        id: fonts
+        env:
+          GH_TOKEN: ${{ secrets.FONT_PACK_TOKEN }}
+          RUN_ID: ${{ inputs.font_run_id }}
+        run: |
+          if [[ -z "$RUN_ID" ]]; then
+            RUN_ID=$(gh run list \
+              --repo poLANd-tf/pretix-custom-fonts \
+              --workflow build.yml \
+              --branch main \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId // empty')
+          fi
+
+          if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::No successful font pack run found"
+            exit 1
+          fi
+
+          echo "Using font pack run ID: $RUN_ID"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
       - name: Download font pack
         uses: actions/download-artifact@v8
         with:
           repository: poLANd-tf/pretix-custom-fonts
           name: pretix_custom_fonts-1.0.0.tar.gz
-          run-id: 36908482964
+          run-id: ${{ steps.fonts.outputs.run_id }}
           github-token: ${{ secrets.FONT_PACK_TOKEN }}
           skip-decompress: true
       - name: Build and push
