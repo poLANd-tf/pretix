@@ -1,0 +1,80 @@
+name: Check for pretix updates
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report changes without triggering a build
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+  packages: read
+
+concurrency:
+  group: check-pretix-update
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'poLANd-tf/pretix' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Compare the stable base with the published image
+        id: compare
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Buildx returns one config or a map of configs keyed by platform.
+          image_layers() {
+            docker buildx imagetools inspect "$1" --format '{{json .Image}}' |
+              jq -ce '
+                (.["linux/amd64"] // .)
+                | select(.os == "linux" and .architecture == "amd64")
+                | .rootfs.diff_ids
+                | select(type == "array" and length > 0)
+                | select(all(.[]; test("^sha256:[0-9a-f]{64}$")))
+              '
+          }
+
+          base=$(image_layers docker.io/pretix/standalone:stable)
+          published=$(image_layers "ghcr.io/${GITHUB_REPOSITORY,,}:latest")
+
+          # FROM preserves the base layers in order. The font steps append layers.
+          current=$(jq -n --argjson base "$base" --argjson image "$published" \
+            '$image[0:($base | length)] == $base')
+          if [[ "$current" == true ]]; then
+            echo "The published image already uses the stable pretix base." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The stable pretix base has changed." >> "$GITHUB_STEP_SUMMARY"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger the Docker build unless one is already active
+        if: steps.compare.outputs.changed == 'true' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          workflow="repos/$GITHUB_REPOSITORY/actions/workflows/build.yml"
+          active=$(gh api "$workflow/runs?per_page=100" \
+            --jq 'any(.workflow_runs[]; .status != "completed" and .event != "pull_request")')
+          if [[ "$active" == true ]]; then
+            echo "A Docker build is already active. Skipping dispatch." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api --method POST "$workflow/dispatches" -f ref=main
+          echo "Triggered build.yml on main." >> "$GITHUB_STEP_SUMMARY"
